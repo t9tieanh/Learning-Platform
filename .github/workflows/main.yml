@@ -7,6 +7,14 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 env:
   REGISTRY: docker.io
@@ -23,8 +31,9 @@ jobs:
   # Check which services changed
   changes:
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     outputs:
+      any: ${{ steps.changes.outputs.any }}
       api-gateway: ${{ steps.changes.outputs.api-gateway }}
       user-service: ${{ steps.changes.outputs.user-service }}
       course-service: ${{ steps.changes.outputs.course-service }}
@@ -43,7 +52,9 @@ jobs:
         id: changes
         run: |
           # Get the list of changed files
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            CHANGED_FILES=""
+          elif [[ "${{ github.event_name }}" == "pull_request" ]]; then
             CHANGED_FILES=$(git diff --name-only ${{ github.event.pull_request.base.sha }} ${{ github.event.pull_request.head.sha }})
           else
             # Handle initial commit or when github.event.before is empty
@@ -67,12 +78,13 @@ jobs:
           echo "assistant-service=$(echo "$CHANGED_FILES" | grep -q 'rest-api/assistant-service' && echo 'true' || echo 'false')" >> $GITHUB_OUTPUT
           echo "notification-service=$(echo "$CHANGED_FILES" | grep -q 'rest-api/notification-service' && echo 'true' || echo 'false')" >> $GITHUB_OUTPUT
           echo "socket-server=$(echo "$CHANGED_FILES" | grep -q 'socket-server' && echo 'true' || echo 'false')" >> $GITHUB_OUTPUT
+          echo "any=$(echo "$CHANGED_FILES" | grep -qE 'rest-api/(api-gateway|user-service|course-service|sale-service|assistant-service|notification-service)|socket-server' && echo 'true' || echo 'false')" >> $GITHUB_OUTPUT
 
   # Build all microservices
   build:
     needs: changes
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     permissions:
       contents: read
       packages: write
@@ -123,14 +135,15 @@ jobs:
         run: echo "⏭️  Skipped building ${{ matrix.service }} (no changes detected)"
 
   deploy:
-    needs: build
+    needs: [changes, build]
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      needs.build.result == 'success' &&
+      (github.event_name == 'workflow_dispatch' || needs.changes.outputs.any == 'true')
+    timeout-minutes: 120
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
       - name: Setup SSH key
         run: |
           mkdir -p ~/.ssh
@@ -141,49 +154,20 @@ jobs:
       - name: Deploy to VPS
         run: |
           ssh -i ~/.ssh/deploy_key -p ${{ secrets.VPS_SSH_PORT }} \
-          ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
-          set -e
+            -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
+            ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} bash -s << 'EOF'
+          set -euo pipefail
 
           echo "🚀 Starting deployment..."
 
           ########################
-          # Variables
-          ########################
-          WORKDIR="$HOME/learning-platform/production"
-          DOCKERHUB_USERNAME="${{ secrets.DOCKERHUB_USERNAME }}"
-
-          API_GATEWAY_IMAGE="learnova_api-gateway"
-          USER_SERVICE_IMAGE="learnova_user-service"
-          COURSE_SERVICE_IMAGE="learnova_course-service"
-          SALE_SERVICE_IMAGE="learnova_sale-service"
-          ASSISTANT_SERVICE_IMAGE="learnova_assistant-service"
-          NOTIFICATION_SERVICE_IMAGE="learnova_notification-service"
-          SOCKET_SERVER_IMAGE="learnova_socket-server"
-
-          ########################
-          # Cleanup on exit
-          ########################
-          cleanup() {
-            if [ "$?" -eq 0 ]; then
-              echo "🧹 Cleaning up production folder..."
-              rm -rf "$WORKDIR"
-              echo "✅ Cleanup completed"
-            else
-              echo "❌ Deployment failed. Keeping current production for investigation."
-            fi
-          }
-
-          trap cleanup EXIT
-
-          ########################
           # Prepare folder
           ########################
-          # Remove existing folder if it exists
-          if [ -d "$WORKDIR" ]; then
-            rm -rf "$WORKDIR"
-          fi
+          WORKDIR="$HOME/learning-platform/production"
           mkdir -p "$WORKDIR"
+          chmod 700 "$WORKDIR"
           cd "$WORKDIR"
+          umask 022
 
           echo "📁 Working directory: $WORKDIR"
 
@@ -208,43 +192,64 @@ jobs:
           ${{ secrets.PROD_DOCKER_COMPOSE_YAML }}
           COMPOSE
 
-          echo "${{ secrets.PROD_SALE_SERVICE_ENV }}" > sale-service.env
-          echo "${{ secrets.PROD_ASSISTANT_SERVICE_ENV }}" > assistant-service.env
-          echo "${{ secrets.PROD_NOTIFICATION_SERVICE_ENV }}" > notification-service.env
-          echo "${{ secrets.PROD_DOCKER_COMPOSE_ENV }}" > .env
+          cat > sale-service.env << 'ENVFILE'
+          ${{ secrets.PROD_SALE_SERVICE_ENV }}
+          ENVFILE
 
-          echo "📄 Files created:"
-          ls -la "$WORKDIR"
+          cat > assistant-service.env << 'ENVFILE'
+          ${{ secrets.PROD_ASSISTANT_SERVICE_ENV }}
+          ENVFILE
+
+          cat > notification-service.env << 'ENVFILE'
+          ${{ secrets.PROD_NOTIFICATION_SERVICE_ENV }}
+          ENVFILE
+
+          cat > .env << 'ENVFILE'
+          ${{ secrets.PROD_DOCKER_COMPOSE_ENV }}
+          ENVFILE
 
           cat > cloudfront-private-key.pem << 'KEY'
           ${{ secrets.AWS_CLOUDFRONT_PRIVATE_KEY_PEM }}
           KEY
-          
-          echo "✅ Config files created"
+
+          echo "📄 Files created:"
+          ls -la "$WORKDIR"
+
+          docker compose config -q
+          echo "✅ Config files valid"
 
           ########################
           # Pull images
           ########################
           echo "📦 Pulling Docker images..."
-
-          docker pull docker.io/$DOCKERHUB_USERNAME/$API_GATEWAY_IMAGE:latest
-          docker pull docker.io/$DOCKERHUB_USERNAME/$USER_SERVICE_IMAGE:latest
-          docker pull docker.io/$DOCKERHUB_USERNAME/$COURSE_SERVICE_IMAGE:latest
-          docker pull docker.io/$DOCKERHUB_USERNAME/$SALE_SERVICE_IMAGE:latest
-          docker pull docker.io/$DOCKERHUB_USERNAME/$ASSISTANT_SERVICE_IMAGE:latest
-          docker pull docker.io/$DOCKERHUB_USERNAME/$NOTIFICATION_SERVICE_IMAGE:latest
-          docker pull docker.io/$DOCKERHUB_USERNAME/$SOCKET_SERVER_IMAGE:latest
+          docker compose pull --quiet
 
           ########################
           # Start services
           ########################
           echo "🚀 Starting services..."
 
-          docker compose down -v || true
-          docker compose up -d
+          docker compose down --remove-orphans || true
+          docker compose up -d --wait --wait-timeout 3600
 
           echo "📊 Service status:"
           docker compose ps
+
+          ########################
+          # Smoke test
+          ########################
+          for i in $(seq 1 60); do
+            if curl -sf -o /dev/null http://127.0.0.1:8888/actuator/health; then
+              echo "✅ api-gateway health OK"
+              break
+            fi
+            if [ "$i" -eq 60 ]; then
+              echo "❌ api-gateway health check failed"
+              docker compose logs --tail 50 api-gateway
+              exit 1
+            fi
+            sleep 10
+          done
 
           ########################
           # Cleanup old images
