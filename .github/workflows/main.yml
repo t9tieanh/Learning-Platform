@@ -246,5 +246,14 @@ jobs:
           echo "📊 Service status:"
           docker compose ps
 
+          ########################
+          # Cleanup old images
+          ########################
+          # Pulling :latest leaves the previous images dangling — remove them so the
+          # shared VPS disk does not fill up after a few deploys.
+          echo "🧹 Pruning dangling images..."
+          docker image prune -f || true
+          df -h /
+
           echo "🎉 Deployment completed successfully!"
           EOF
